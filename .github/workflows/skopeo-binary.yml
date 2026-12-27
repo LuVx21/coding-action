@@ -56,7 +56,7 @@ jobs:
 
               # CGO_ENABLED=0 纯静态构建，无需 C 依赖；以当前用户运行便于 actions/cache 读写缓存
               docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-                -v $PWD:/build -v "${GITHUB_WORKSPACE}/.gocache:/tmp/.cache/go-build" \
+                -w /build -v $PWD:/build -v "${GITHUB_WORKSPACE}/.gocache:/tmp/.cache/go-build" \
                 "${build_image}" sh -ec '
                 export CGO_ENABLED=0 GO111MODULE=on
                 BUILD_TAGS="exclude_graphdriver_devicemapper exclude_graphdriver_btrfs containers_image_openpgp"
