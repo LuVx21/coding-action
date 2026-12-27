@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - main
-  pull_request:
-    branches:
-      - main
   schedule:
     - cron: "0 1 * * *"
   workflow_dispatch:
@@ -23,15 +20,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - name: Checkout
+      - name: 检出代码
         uses: actions/checkout@v7
-      - name: Go build cache
+      - name: 同步远端最新分支
+        id: sync
+        run: |
+          set -eux
+          git fetch origin "${GITHUB_REF_NAME}"
+          git reset --hard FETCH_HEAD
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Go 构建缓存
         uses: actions/cache@v6
         with:
           path: .gocache
           key: gocache-${{ runner.os }}-${{ github.run_id }}
           restore-keys: gocache-${{ runner.os }}-
-      - name: Build Skopeo
+      - name: 构建 Skopeo
         id: build_skopeo
         run: |
           set -eux
@@ -41,32 +45,36 @@ jobs:
 
           ADD_TAG=""
           tags="$(git ls-remote --tags $APP_REPO | grep -E 'v[1-9][0-9]*\.[0-9]+\.[0-9]+$' | awk -F'tags/' '{print $2}' | sort -V)"
-          new_tags="$({ printf "%s\n" "$tags" | sed -n '{/\.0$/{g;p}};h' | tail -4; printf "%s\n" "$tags" | tail -1; } | sort -Vru | tr '\n' ' ')"
-          echo "::debug::[Tags] $new_tags"
+          new_tags="$({ printf "%s\n" "$tags" | awk '/\.0$/{print prev} {prev=$0}' | tail -4; printf "%s\n" "$tags" | tail -1; } | sort -Vru | tr '\n' ' ')"
+          echo "::debug::[候选标签] $new_tags"
 
           build_image="golang:alpine"
           mkdir -p "${GITHUB_WORKSPACE}/.gocache"
 
           for t in $new_tags; do
-            echo "[check] $t"
+            echo "[检查] $t"
             if ! grep -Fxq "$t" <<< "${APP_VERSION}"; then
-              echo "::group::[Build] $t"
+              echo "::group::[构建] $t"
               git clone -q --depth=1 --branch $t $APP_REPO
               pushd ${APP}
 
-              # CGO_ENABLED=0 纯静态构建，无需 C 依赖；以当前用户运行便于 actions/cache 读写缓存
+              # 基于 golang:alpine 安装 git，供 go build 注入 VCS commit 信息
+              mkdir -p /tmp/skopeo-builder
+              printf 'FROM %s\nRUN apk add --no-cache git\n' "${build_image}" > /tmp/skopeo-builder/Dockerfile
+              docker build -q -t skopeo-builder:local /tmp/skopeo-builder
+
+              # CGO_ENABLED=0 纯静态构建，无需 C 依赖；对齐上游 local-cross，不加 -buildmode=pie
+              # 使用当前用户运行，便于 actions/cache 读写缓存
               docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
                 -w /build -v $PWD:/build -v "${GITHUB_WORKSPACE}/.gocache:/tmp/.cache/go-build" \
-                "${build_image}" sh -ec '
+                "skopeo-builder:local" sh -ec '
                 export CGO_ENABLED=0 GO111MODULE=on
                 BUILD_TAGS="exclude_graphdriver_devicemapper exclude_graphdriver_btrfs containers_image_openpgp"
                 mkdir -p ./bin
                 for target in linux/amd64 linux/arm64 linux/ppc64le darwin/amd64 darwin/arm64; do
                   os="${target%/*}"
                   arch="${target#*/}"
-                  pie=""
-                  if [ "$os" = "linux" ]; then pie="-buildmode=pie"; fi
-                  GOOS="$os" GOARCH="$arch" go build -mod=vendor $pie -tags "$BUILD_TAGS" \
+                  GOOS="$os" GOARCH="$arch" go build -mod=vendor -tags "$BUILD_TAGS" \
                     -o "./bin/skopeo-${os}-${arch}" ./cmd/skopeo
                 done
                 cd ./bin
@@ -79,31 +87,38 @@ jobs:
 
               ls -al bin/
               popd
-              ADD_TAG=$t
 
-              echo "::debug::[Push file]"
-              echo "${t}" >> version-skopeo.txt
-              git config user.email "lework@yeah.net"
-              git config user.name "lework"
-              git add version-skopeo.txt
-              git commit -m "$APP $ADD_TAG (Github Actions Automatically Built in $(date -u +'%Y-%m-%d %H:%M UTC'))"
+              cat ./skopeo/bin/*.md5 ./skopeo/bin/*.sha256 > CHECKSUMS.txt
+              (cd ./skopeo/bin && for f in *.md5; do md5sum -c "$f"; done && for f in *.sha256; do sha256sum -c "$f"; done)
+
+              ADD_TAG=$t
               echo "ADD_TAG=${ADD_TAG}" >> $GITHUB_OUTPUT
-              cat ./skopeo/bin/*.sha256 > CHECKSUMS.txt
-              (cd ./skopeo/bin && sha256sum -c "${GITHUB_WORKSPACE}/CHECKSUMS.txt")
               echo "::endgroup::"
               break
             else
-              echo "::debug::[skip] $t"
+              echo "::debug::[跳过] $t"
             fi
           done
-      - name: Push changes
-        if: ${{ github.event_name != 'pull_request' && steps.build_skopeo.outputs.ADD_TAG != '' }}
-        run: git push origin "HEAD:${GITHUB_REF_NAME}"
-      - name: Release
+      - name: 发布 Release
         uses: softprops/action-gh-release@v3
-        if: ${{ github.event_name != 'pull_request' && steps.build_skopeo.outputs.ADD_TAG != '' }}
+        if: ${{ steps.build_skopeo.outputs.ADD_TAG != '' }}
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: "skopeo-${{ steps.build_skopeo.outputs.ADD_TAG }}"
+          target_commitish: ${{ steps.sync.outputs.sha }}
           files: ./skopeo/bin/skopeo-*
           body_path: ./CHECKSUMS.txt
+      - name: 记录版本并推送
+        if: ${{ steps.build_skopeo.outputs.ADD_TAG != '' }}
+        env:
+          ADD_TAG: ${{ steps.build_skopeo.outputs.ADD_TAG }}
+        run: |
+          set -eux
+          git config user.email "yeyu0926@hotmail.com"
+          git config user.name "F.LuVx"
+          echo "${ADD_TAG}" >> version-skopeo.txt
+          git add version-skopeo.txt
+          git commit -m "skopeo ${ADD_TAG}（GitHub Actions 自动构建于 $(date -u +'%Y-%m-%d %H:%M UTC')）"
+          git fetch origin "${GITHUB_REF_NAME}"
+          git rebase FETCH_HEAD
+          git push origin "HEAD:${GITHUB_REF_NAME}"
