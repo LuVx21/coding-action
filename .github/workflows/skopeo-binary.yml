@@ -89,7 +89,7 @@ jobs:
               git commit -m "$APP $ADD_TAG (Github Actions Automatically Built in $(date -u +'%Y-%m-%d %H:%M UTC'))"
               echo "ADD_TAG=${ADD_TAG}" >> $GITHUB_OUTPUT
               cat ./skopeo/bin/*.sha256 > CHECKSUMS.txt
-              (cd ./skopeo/bin && sha256sum -c ../CHECKSUMS.txt)
+              (cd ./skopeo/bin && sha256sum -c "${GITHUB_WORKSPACE}/CHECKSUMS.txt")
               echo "::endgroup::"
               break
             else
