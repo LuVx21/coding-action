@@ -1,0 +1,109 @@
+name: skopeo-binary-build
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: skopeo-binary
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Go build cache
+        uses: actions/cache@v6
+        with:
+          path: .gocache
+          key: gocache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: gocache-${{ runner.os }}-
+      - name: Build Skopeo
+        id: build_skopeo
+        run: |
+          set -eux
+          APP=skopeo
+          APP_VERSION=$(cat version-skopeo.txt 2>/dev/null || true)
+          APP_REPO="https://github.com/podman-container-tools/skopeo.git"
+
+          ADD_TAG=""
+          tags="$(git ls-remote --tags $APP_REPO | grep -E 'v[1-9][0-9]*\.[0-9]+\.[0-9]+$' | awk -F'tags/' '{print $2}' | sort -V)"
+          new_tags="$({ printf "%s\n" "$tags" | sed -n '{/\.0$/{g;p}};h' | tail -4; printf "%s\n" "$tags" | tail -1; } | sort -Vru | tr '\n' ' ')"
+          echo "::debug::[Tags] $new_tags"
+
+          build_image="golang:alpine"
+          mkdir -p "${GITHUB_WORKSPACE}/.gocache"
+
+          for t in $new_tags; do
+            echo "[check] $t"
+            if ! grep -Fxq "$t" <<< "${APP_VERSION}"; then
+              echo "::group::[Build] $t"
+              git clone -q --depth=1 --branch $t $APP_REPO
+              pushd ${APP}
+
+              # CGO_ENABLED=0 纯静态构建，无需 C 依赖；以当前用户运行便于 actions/cache 读写缓存
+              docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+                -v $PWD:/build -v "${GITHUB_WORKSPACE}/.gocache:/tmp/.cache/go-build" \
+                "${build_image}" sh -ec '
+                export CGO_ENABLED=0 GO111MODULE=on
+                BUILD_TAGS="exclude_graphdriver_devicemapper exclude_graphdriver_btrfs containers_image_openpgp"
+                mkdir -p ./bin
+                for target in linux/amd64 linux/arm64 linux/ppc64le darwin/amd64 darwin/arm64; do
+                  os="${target%/*}"
+                  arch="${target#*/}"
+                  pie=""
+                  if [ "$os" = "linux" ]; then pie="-buildmode=pie"; fi
+                  GOOS="$os" GOARCH="$arch" go build -mod=vendor $pie -tags "$BUILD_TAGS" \
+                    -o "./bin/skopeo-${os}-${arch}" ./cmd/skopeo
+                done
+                cd ./bin
+                for f in skopeo-*; do
+                  test -s "$f"
+                  md5sum "$f" > "$f.md5"
+                  sha256sum "$f" > "$f.sha256"
+                done
+              '
+
+              ls -al bin/
+              popd
+              ADD_TAG=$t
+
+              echo "::debug::[Push file]"
+              echo "${t}" >> version-skopeo.txt
+              git config user.email "lework@yeah.net"
+              git config user.name "lework"
+              git add version-skopeo.txt
+              git commit -m "$APP $ADD_TAG (Github Actions Automatically Built in $(date -u +'%Y-%m-%d %H:%M UTC'))"
+              echo "ADD_TAG=${ADD_TAG}" >> $GITHUB_OUTPUT
+              cat ./skopeo/bin/*.sha256 > CHECKSUMS.txt
+              (cd ./skopeo/bin && sha256sum -c ../CHECKSUMS.txt)
+              echo "::endgroup::"
+              break
+            else
+              echo "::debug::[skip] $t"
+            fi
+          done
+      - name: Push changes
+        if: ${{ github.event_name != 'pull_request' && steps.build_skopeo.outputs.ADD_TAG != '' }}
+        run: git push origin "HEAD:${GITHUB_REF_NAME}"
+      - name: Release
+        uses: softprops/action-gh-release@v3
+        if: ${{ github.event_name != 'pull_request' && steps.build_skopeo.outputs.ADD_TAG != '' }}
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: "skopeo-${{ steps.build_skopeo.outputs.ADD_TAG }}"
+          files: ./skopeo/bin/skopeo-*
+          body_path: ./CHECKSUMS.txt
