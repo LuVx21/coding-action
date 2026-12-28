@@ -47,29 +47,30 @@ jobs:
 
           ADD_TAG=""
           tags="$(git ls-remote --tags $APP_REPO | grep -E 'v[1-9][0-9]*\.[0-9]+\.[0-9]+$' | awk -F'tags/' '{print $2}' | sort -V)"
-          new_tags="$({ printf "%s\n" "$tags" | awk '/\.0$/{print prev} {prev=$0}' | tail -4; printf "%s\n" "$tags" | tail -1; } | sort -Vru | tr '\n' ' ')"
-          echo "::debug::[候选标签] $new_tags"
+          latest_tag="$(printf "%s\n" "$tags" | tail -1)"
+          recorded_tag="$(printf "%s\n" "${APP_VERSION}" | sort -V | tail -1)"
+          echo "::debug::[最新标签] ${latest_tag:-无} / [已记录] ${recorded_tag:-无}"
 
           build_image="golang:alpine"
           mkdir -p "${GITHUB_WORKSPACE}/.gocache"
 
-          for t in $new_tags; do
-            echo "[检查] $t"
-            if ! grep -Fxq "$t" <<< "${APP_VERSION}"; then
-              echo "::group::[构建] $t"
-              git clone -q --depth=1 --branch $t $APP_REPO
-              pushd ${APP}
+          if [ "$latest_tag" != "$recorded_tag" ] &&
+             [ "$(printf "%s\n%s\n" "$latest_tag" "$recorded_tag" | sort -V | tail -1)" = "$latest_tag" ]; then
+            t="$latest_tag"
+            echo "::group::[构建] $t"
+            git clone -q --depth=1 --branch $t $APP_REPO
+            pushd ${APP}
 
-              # 基于 golang:alpine 安装 git，供 go build 注入 VCS commit 信息
-              mkdir -p /tmp/skopeo-builder
-              printf 'FROM %s\nRUN apk add --no-cache git\n' "${build_image}" > /tmp/skopeo-builder/Dockerfile
-              docker build -q -t skopeo-builder:local /tmp/skopeo-builder
+            # 基于 golang:alpine 安装 git，供 go build 注入 VCS commit 信息
+            mkdir -p /tmp/skopeo-builder
+            printf 'FROM %s\nRUN apk add --no-cache git\n' "${build_image}" > /tmp/skopeo-builder/Dockerfile
+            docker build -q -t skopeo-builder:local /tmp/skopeo-builder
 
-              # CGO_ENABLED=0 纯静态构建，无需 C 依赖；对齐上游 local-cross，不加 -buildmode=pie
-              # 使用当前用户运行，便于 actions/cache 读写缓存
-              docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-                -w /build -v $PWD:/build -v "${GITHUB_WORKSPACE}/.gocache:/tmp/.cache/go-build" \
-                "skopeo-builder:local" sh -ec '
+            # CGO_ENABLED=0 纯静态构建，无需 C 依赖；对齐上游 local-cross，不加 -buildmode=pie
+            # 使用当前用户运行，便于 actions/cache 读写缓存
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+              -w /build -v $PWD:/build -v "${GITHUB_WORKSPACE}/.gocache:/tmp/.cache/go-build" \
+              "skopeo-builder:local" sh -ec '
                 export CGO_ENABLED=0 GO111MODULE=on
                 BUILD_TAGS="exclude_graphdriver_devicemapper exclude_graphdriver_btrfs containers_image_openpgp"
                 mkdir -p ./bin
@@ -86,26 +87,23 @@ jobs:
                 done
               '
 
-              ls -al bin/
-              popd
+            ls -al bin/
+            popd
 
-              cat ./skopeo/bin/*.sha256 > CHECKSUMS.txt
-              (cd ./skopeo/bin && sha256sum -c "${GITHUB_WORKSPACE}/CHECKSUMS.txt")
+            cat ./skopeo/bin/*.sha256 > CHECKSUMS.txt
+            (cd ./skopeo/bin && sha256sum -c "${GITHUB_WORKSPACE}/CHECKSUMS.txt")
 
-              ADD_TAG=$t
-              echo "ADD_TAG=${ADD_TAG}" >> $GITHUB_OUTPUT
-              echo "::endgroup::"
-              break
-            else
-              echo "::debug::[跳过] $t"
-            fi
-          done
+            ADD_TAG=$t
+            echo "ADD_TAG=${ADD_TAG}" >> $GITHUB_OUTPUT
+            echo "::endgroup::"
+          fi
       - name: 发布 Release
         uses: softprops/action-gh-release@v3
         if: ${{ steps.build_skopeo.outputs.ADD_TAG != '' }}
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: "skopeo-${{ steps.build_skopeo.outputs.ADD_TAG }}"
+          make_latest: legacy
           target_commitish: ${{ steps.sync.outputs.sha }}
           files: ./skopeo/bin/skopeo-*
           body_path: ./CHECKSUMS.txt
