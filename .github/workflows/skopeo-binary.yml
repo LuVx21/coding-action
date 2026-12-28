@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - '.github/**'
   schedule:
     - cron: "0 1 * * *"
   workflow_dispatch:
@@ -80,7 +82,6 @@ jobs:
                 cd ./bin
                 for f in skopeo-*; do
                   test -s "$f"
-                  md5sum "$f" > "$f.md5"
                   sha256sum "$f" > "$f.sha256"
                 done
               '
@@ -88,8 +89,8 @@ jobs:
               ls -al bin/
               popd
 
-              cat ./skopeo/bin/*.md5 ./skopeo/bin/*.sha256 > CHECKSUMS.txt
-              (cd ./skopeo/bin && for f in *.md5; do md5sum -c "$f"; done && for f in *.sha256; do sha256sum -c "$f"; done)
+              cat ./skopeo/bin/*.sha256 > CHECKSUMS.txt
+              (cd ./skopeo/bin && sha256sum -c "${GITHUB_WORKSPACE}/CHECKSUMS.txt")
 
               ADD_TAG=$t
               echo "ADD_TAG=${ADD_TAG}" >> $GITHUB_OUTPUT
