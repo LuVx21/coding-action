@@ -1,8 +1,10 @@
 # 功能清单
 
-## 已实现
+## 同步上游仓库（syncfork）
 
-### 同步上游仓库（syncfork，gh 轻量版）
+将上游仓库指定分支的更新同步到当前仓库，提供两个版本，按需选用。
+
+### 轻量版（syncfork）
 
 - 位置：`.github/actions/syncfork/action.yml`
 - 能力：供其他仓库的 workflow 引用的 composite action，将上游仓库指定分支的新提交快进同步到当前仓库；同步由 GitHub 服务端完成，runner 无需 checkout。
@@ -12,7 +14,7 @@
 - 输入：`upstream`（可选，`owner/repo`，仅非 fork 仓库生效）、`branch`（可选，默认当前仓库默认分支）。
 - 输出：`updated`、`mode`（`up-to-date` / `synced`）、`branch`、`head-sha`，并在 step summary 中展示实际同步的上游与最新提交。
 
-### 同步上游仓库（syncfork-git，git 升级版）
+### 升级版（syncfork-git）
 
 - 位置：`.github/actions/syncfork-git/action.yml`
 - 能力：用 git 命令行同步上游指定分支的更新，不依赖 `gh`（仅依赖 git、curl、jq）；支持任意上游仓库，分叉时自动生成合并提交，冲突时中止并列出冲突文件。
@@ -22,14 +24,14 @@
 - 输入：`upstream`、`branch`，与轻量版一致。
 - 输出：`updated`、`mode`（`up-to-date` / `fast-forward` / `merge`）、`branch`、`head-sha`，并在 step summary 中展示同步结果。
 
-### 调用前提（两个版本通用）
+### 调用前提（两版通用）
 
 - 令牌由调用方在 `env` 中传入 `SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}`（composite action 不能直接读取 `secrets` 上下文），未设置时回退到 `github.token`；使用 `github.token` 时需 `permissions: contents: write`。
 - 上游更新含 `.github/workflows/` 文件时，classic PAT 需 `repo` + `workflow` 权限，细粒度 PAT 需 `Contents: 读写`；`github.token` 无 `workflows` 权限会失败。
 - 使用 PAT 推送会触发目标仓库的 `on: push` 工作流，调用方应配置 `concurrency` 避免重复运行。
 - 升级版还需先执行 `actions/checkout` 并将 `fetch-depth` 设为 `0`（浅克隆会尝试补全历史，仍失败则报错）。
 
-升级版示例：
+### 调用示例（升级版）
 
 ```yaml
 on:
@@ -55,4 +57,42 @@ jobs:
         with:
           fetch-depth: 0
       - uses: LuVx21/coding-action/.github/actions/syncfork-git@main
+```
+
+## 通用下载（download）
+
+- 位置：`.github/actions/download/action.yml`
+- 能力：从指定仓库的 Release 按文件名精确下载资产，自动识别 `.tar.gz` / `.tgz` / `.tar.bz2` / `.tbz2` / `.tar.xz` / `.txz` / `.zip` 并解压；若解压结果只有单一顶层文件或目录，最多自动下钻两层，方便调用方直接使用；普通文件自动赋予可执行权限（非 Windows）。
+- 输入：
+  - `repo`（必填，`owner/repo`）：目标仓库。
+  - `tag`（可选，默认 `latest`）：Release 标签，`latest` 表示最新 Release。
+  - `fileName`（必填）：Release 中的资产文件名，必须精确匹配，不允许路径分隔符。
+  - `token`（可选）：访问 GitHub API 的令牌，留空使用 `github.token`；下载私有仓库 Release 时需传入有读取权限的令牌。
+- 输出：`file-path`，下载并解压后的文件或目录绝对路径；下载文件保存在 `${{ github.workspace }}/.downloaded/<fileName>`。
+- 调用前提：runner 需具备 curl、jq、tar、unzip；所有输入经环境变量传入脚本，避免命令注入。
+
+### 调用示例
+
+```yaml
+- uses: LuVx21/coding-action/.github/actions/download@main
+  with:
+    repo: owner/repo
+    tag: latest
+    fileName: tool-linux-amd64.tar.gz
+```
+
+## 磁盘扩容（maximize）
+
+- 位置：`.github/actions/maximize/action.yml`
+- 能力：在 Linux runner 上删除预装的大体积组件（.NET、Android、Haskell、CodeQL），借助 `easimon/maximize-build-space@v10` 扩展可用磁盘空间，并在清理前后打印 `df -hT` 便于对比。
+- 输入：`rootReserveMb`（可选，默认 `1536`），根分区保留空间（MB）；`swapSizeMb`（可选，默认 `2048`），Swap 大小（MB）。
+- 调用前提：仅适用于 Linux（Ubuntu）runner。
+
+### 调用示例
+
+```yaml
+- uses: LuVx21/coding-action/.github/actions/maximize@main
+  with:
+    rootReserveMb: '1536'
+    swapSizeMb: '2048'
 ```

@@ -46,7 +46,7 @@ jobs:
           APP_REPO="https://github.com/podman-container-tools/skopeo.git"
 
           ADD_TAG=""
-          tags="$(git ls-remote --tags $APP_REPO | grep -E 'v[1-9][0-9]*\.[0-9]+\.[0-9]+$' | awk -F'tags/' '{print $2}' | sort -V)"
+          tags="$(git ls-remote --tags "$APP_REPO" | grep -E 'v[1-9][0-9]*\.[0-9]+\.[0-9]+$' | awk -F'tags/' '{print $2}' | sort -V)"
           latest_tag="$(printf "%s\n" "$tags" | tail -1)"
           recorded_tag="$(printf "%s\n" "${APP_VERSION}" | sort -V | tail -1)"
           echo "::debug::[最新标签] ${latest_tag:-无} / [已记录] ${recorded_tag:-无}"
@@ -58,8 +58,8 @@ jobs:
              [ "$(printf "%s\n%s\n" "$latest_tag" "$recorded_tag" | sort -V | tail -1)" = "$latest_tag" ]; then
             t="$latest_tag"
             echo "::group::[构建] $t"
-            git clone -q --depth=1 --branch $t $APP_REPO
-            pushd ${APP}
+            git clone -q --depth=1 --branch "$t" "$APP_REPO"
+            pushd "${APP}"
 
             # 基于 golang:alpine 安装 git，供 go build 注入 VCS commit 信息
             mkdir -p /tmp/skopeo-builder
@@ -69,7 +69,7 @@ jobs:
             # CGO_ENABLED=0 纯静态构建，无需 C 依赖；对齐上游 local-cross，不加 -buildmode=pie
             # 使用当前用户运行，便于 actions/cache 读写缓存
             docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-              -w /build -v $PWD:/build -v "${GITHUB_WORKSPACE}/.gocache:/tmp/.cache/go-build" \
+              -w /build -v "$PWD:/build" -v "${GITHUB_WORKSPACE}/.gocache:/tmp/.cache/go-build" \
               "skopeo-builder:local" sh -ec '
                 export CGO_ENABLED=0 GO111MODULE=on
                 BUILD_TAGS="exclude_graphdriver_devicemapper exclude_graphdriver_btrfs containers_image_openpgp"
@@ -94,7 +94,7 @@ jobs:
             (cd ./skopeo/bin && sha256sum -c "${GITHUB_WORKSPACE}/CHECKSUMS.txt")
 
             ADD_TAG=$t
-            echo "ADD_TAG=${ADD_TAG}" >> $GITHUB_OUTPUT
+            echo "ADD_TAG=${ADD_TAG}" >> "$GITHUB_OUTPUT"
             echo "::endgroup::"
           fi
       - name: 发布 Release
