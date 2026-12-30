@@ -13,6 +13,10 @@ inputs:
     description: 要同步的分支名，留空则使用当前仓库的默认分支
     required: false
     default: ''
+  token:
+    description: 用于 API 调用与推送的令牌，留空则依次回退 env.SYNC_TOKEN、github.token；github.token 不能推送 .github/workflows/* 变更，同步含 workflow 文件的上游更新时需传有 workflows 权限的 PAT
+    required: false
+    default: ''
 
 outputs:
   updated:
@@ -36,14 +40,17 @@ runs:
       env:
         INPUT_UPSTREAM: ${{ inputs.upstream }}
         INPUT_BRANCH: ${{ inputs.branch }}
+        INPUT_TOKEN: ${{ inputs.token }}
       run: |
         echo "=============================================================================="
         echo "upstream: ${INPUT_UPSTREAM:-（未指定）}"
         echo "branch:   ${INPUT_BRANCH:-（未指定，取当前仓库默认分支）}"
-        if [ -n "${SYNC_TOKEN:-}" ]; then
-          echo "token:    已通过 SYNC_TOKEN 注入"
+        if [ -n "${INPUT_TOKEN:-}" ]; then
+          echo "token:    已通过 inputs.token 注入"
+        elif [ -n "${SYNC_TOKEN:-}" ]; then
+          echo "token:    已通过 env.SYNC_TOKEN 注入（兼容旧传参）"
         else
-          echo "token:    未设置 SYNC_TOKEN，使用 github.token"
+          echo "token:    未设置，使用 github.token"
         fi
         echo "=============================================================================="
 
@@ -53,14 +60,15 @@ runs:
       env:
         INPUT_UPSTREAM: ${{ inputs.upstream }}
         INPUT_BRANCH: ${{ inputs.branch }}
+        INPUT_TOKEN: ${{ inputs.token }}
         DEFAULT_TOKEN: ${{ github.token }}
         REPO: ${{ github.repository }}
       run: |
         set -euo pipefail
 
-        export GH_TOKEN="${SYNC_TOKEN:-$DEFAULT_TOKEN}"
+        export GH_TOKEN="${INPUT_TOKEN:-${SYNC_TOKEN:-$DEFAULT_TOKEN}}"
         if [ -z "$GH_TOKEN" ]; then
-          echo "::error::缺少令牌：请在调用方 workflow 的 env 中设置 SYNC_TOKEN: \${{ secrets.SYNC_TOKEN }}"
+          echo "::error::缺少令牌：请在调用方 workflow 中通过 with.token 或 env.SYNC_TOKEN 注入 \${{ secrets.SYNC_TOKEN }}"
           exit 1
         fi
 
