@@ -1,23 +1,24 @@
-# 用途：复用型 composite action，用 git 命令行把上游仓库指定分支的更新同步到当前仓库，
-# 供其他仓库的 workflow 引用；是 syncfork（gh repo sync 版）的升级版。
-# 支持上游任意指定、分叉时默认生成合并提交（可选 rebase 变基）、冲突时中止并列出冲突文件；
-# 调用方需先 actions/checkout（fetch-depth: 0）并通过 env 注入 SYNC_TOKEN。
-name: 同步上游仓库（git 版）
-description: 用 git 同步上游仓库指定分支的更新，支持快进、合并提交与可选 rebase，冲突时中止并列出冲突文件
-
+# 用途：复用型 composite action，统一入口把上游仓库指定分支的更新同步到当前仓库，
+# 供其他仓库的 workflow 引用。
+# 先用 compare API 判断分叉状态：可快进时走服务端 gh repo sync（无需 checkout/clone），
+# 与上游分叉且策略为 merge/rebase、或 fork 尚无该分支时，才按需 git init + fetch 到 $RUNNER_TEMP 临时目录完成整合与推送。
+# 令牌通过 with.token 或 env.SYNC_TOKEN 注入（回退 github.token）；
+# 上游更新含 .github/workflows/* 时需传具有 workflows 权限的 PAT。
+name: 同步上游仓库（统一入口）
+description: 先判断分叉状态，能快进走 gh 服务端同步，分叉按策略走 git 合并/变基，调用方无需 checkout
 inputs:
   upstream:
     description: 上游仓库名，格式为 owner/repo；留空则自动取当前 fork 仓库的父仓库
     required: false
     default: ''
   branch:
-    description: 要同步的分支名，留空则使用当前仓库的默认分支
+    description: 要同步的分支名，留空则使用当前仓库的默认分支；上下游使用同名分支
     required: false
     default: ''
   strategy:
-    description: 同步策略，merge（默认，生成合并提交）或 rebase（变基并强推，会改写本地提交 SHA）
+    description: 同步策略，fast-forward（默认，分叉即拒绝）、merge（生成合并提交）、rebase（变基并强推，会改写本地提交 SHA）
     required: false
-    default: 'merge'
+    default: 'fast-forward'
   token:
     description: 用于 API 调用与推送的令牌，留空则依次回退 env.SYNC_TOKEN、github.token；github.token 不能推送 .github/workflows/* 变更，同步含 workflow 文件的上游更新时需传有 workflows 权限的 PAT
     required: false
@@ -49,13 +50,13 @@ runs:
         INPUT_TOKEN: ${{ inputs.token }}
       run: |
         echo "=============================================================================="
-        echo "upstream: ${INPUT_UPSTREAM:-（未指定）}"
+        echo "upstream: ${INPUT_UPSTREAM:-（未指定，自动取父仓库）}"
         echo "branch:   ${INPUT_BRANCH:-（未指定，取当前仓库默认分支）}"
-        echo "strategy: ${INPUT_STRATEGY:-merge}"
+        echo "strategy: ${INPUT_STRATEGY:-fast-forward}"
         if [ -n "${INPUT_TOKEN:-}" ]; then
           echo "token:    已通过 inputs.token 注入"
         elif [ -n "${SYNC_TOKEN:-}" ]; then
-          echo "token:    已通过 env.SYNC_TOKEN 注入（兼容旧传参）"
+          echo "token:    已通过 env.SYNC_TOKEN 注入"
         else
           echo "token:    未设置，使用 github.token"
         fi
@@ -79,11 +80,12 @@ runs:
           echo "::error::缺少令牌：请在调用方 workflow 中通过 with.token 或 env.SYNC_TOKEN 注入 \${{ secrets.SYNC_TOKEN }}"
           exit 1
         fi
-        # 从 GitHub API 读取父仓库与默认分支，不依赖 gh，也不依赖事件 payload
-        if ! REPO_JSON=$(curl -fsSL \
-          -H "Authorization: Bearer ${TOKEN}" \
-          -H "Accept: application/vnd.github+json" \
-          "https://api.github.com/repos/${REPO}"); then
+        API_HDR=(-H "Authorization: Bearer ${TOKEN}" \
+                 -H "Accept: application/vnd.github+json" \
+                 -H "X-GitHub-Api-Version: 2022-11-28")
+
+        # 一次读取当前仓库信息，取父仓库与默认分支，不依赖事件 payload
+        if ! REPO_JSON=$(curl -fsSL "${API_HDR[@]}" "https://api.github.com/repos/${REPO}"); then
           echo "::error::读取当前仓库 ${REPO} 的信息失败，请检查令牌权限或仓库是否存在"
           exit 1
         fi
@@ -104,8 +106,9 @@ runs:
           echo "::error::upstream 格式应为 owner/repo，当前值: ${UPSTREAM}"
           exit 1
         fi
-        if [ "$(printf '%s' "$UPSTREAM" | tr '[:upper:]' '[:lower:]')" = \
-             "$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')" ]; then
+        UPSTREAM_LC=$(printf '%s' "$UPSTREAM" | tr '[:upper:]' '[:lower:]')
+        REPO_LC=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')
+        if [ "$UPSTREAM_LC" = "$REPO_LC" ]; then
           echo "::error::upstream 不能是当前仓库自身: ${REPO}"
           exit 1
         fi
@@ -116,147 +119,210 @@ runs:
           exit 1
         fi
 
-        STRATEGY="${INPUT_STRATEGY:-merge}"
-        if [ "$STRATEGY" != "merge" ] && [ "$STRATEGY" != "rebase" ]; then
-          echo "::error::strategy 只能是 merge 或 rebase，当前值: ${STRATEGY}"
-          exit 1
-        fi
+        STRATEGY="${INPUT_STRATEGY:-fast-forward}"
+        case "$STRATEGY" in
+          fast-forward|merge|rebase) ;;
+          *) echo "::error::strategy 只能是 fast-forward、merge 或 rebase，当前值: ${STRATEGY}"; exit 1 ;;
+        esac
 
-        if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-          echo "::error::当前目录不是 git 仓库，请先使用 actions/checkout 检出当前仓库"
-          exit 1
-        fi
-
-        # 统一用令牌配置 github.com 的认证头，避免把令牌拼进 URL 暴露到日志；
-        # 无论成功还是失败退出，都要清除本地配置中的凭据，防止后续步骤或 runner 复用时残留
-        cleanup_auth() {
-          git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true
-          unset AUTH_B64 TOKEN
-        }
-        trap cleanup_auth EXIT
-
-        AUTH_B64=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')
-        git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true
-        git config --local http.https://github.com/.extraheader "AUTHORIZATION: basic ${AUTH_B64}"
-
+        REPO_OWNER="${REPO%%/*}"
+        ENC_BRANCH=$(printf '%s' "$BRANCH" | sed 's|%|%25|g; s|/|%2F|g; s| |%20|g; s|#|%23|g; s|?|%3F|g')
         ORIGIN_URL="https://github.com/${REPO}.git"
         UPSTREAM_URL="https://github.com/${UPSTREAM}.git"
 
-        # 先确认当前仓库是否已有该分支：ls-remote --exit-code 返回 0=存在，2=不存在，其余=访问失败
-        set +e
-        git ls-remote --exit-code --heads "$ORIGIN_URL" "refs/heads/${BRANCH}" >/dev/null
-        LS_RC=$?
-        set -e
-        case "$LS_RC" in
-          0) FORK_BRANCH_EXISTS=1 ;;
-          2)
-            FORK_BRANCH_EXISTS=0
-            echo "当前仓库不存在分支 ${BRANCH}，将从上游 ${UPSTREAM} 创建"
-            ;;
-          *)
-            echo "::error::无法查询当前仓库 ${REPO} 的分支 ${BRANCH}（git ls-remote 退出码 ${LS_RC}），请检查仓库名及令牌权限"
-            exit 1
-            ;;
-        esac
+        TMP_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/syncfork-api.XXXXXX")
+        WORKDIR=""
+        cleanup_all() {
+          if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
+            git -C "$WORKDIR" config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true
+            rm -rf "$WORKDIR"
+          fi
+          rm -rf "$TMP_DIR"
+          unset AUTH_B64 TOKEN GH_TOKEN
+        }
+        trap cleanup_all EXIT
 
-        # 浅克隆会导致找不到共同祖先，先按可用远端补全历史
-        if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
-          echo "检测到浅克隆，尝试拉取完整历史..."
-          if [ "$FORK_BRANCH_EXISTS" -eq 1 ]; then
-            git fetch --unshallow --no-tags "$ORIGIN_URL" \
-              "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" || true
-          else
-            git fetch --unshallow --no-tags "$UPSTREAM_URL" \
-              "+refs/heads/${BRANCH}:refs/remotes/upstream/${BRANCH}" || true
-          fi
-          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
-            echo "::error::仓库仍为浅克隆，无法可靠判断合并基线，请将 checkout 步骤的 fetch-depth 设为 0"
-            exit 1
-          fi
+        # 确认上游分支存在
+        if ! UPSTREAM_CODE=$(curl -sS -o /dev/null -w '%{http_code}' "${API_HDR[@]}" \
+          "https://api.github.com/repos/${UPSTREAM}/branches/${ENC_BRANCH}"); then
+          echo "::error::无法查询上游 ${UPSTREAM} 的分支 ${BRANCH}，请检查网络或令牌权限"
+          exit 1
         fi
-
-        if [ "$FORK_BRANCH_EXISTS" -eq 1 ]; then
-          if ! git fetch --no-tags --prune "$ORIGIN_URL" \
-            "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"; then
-            echo "::error::拉取当前仓库分支 ${BRANCH} 失败，请检查分支是否存在及令牌权限"
-            exit 1
-          fi
-        fi
-        if ! git fetch --no-tags --prune "$UPSTREAM_URL" \
-          "+refs/heads/${BRANCH}:refs/remotes/upstream/${BRANCH}"; then
-          echo "::error::拉取上游 ${UPSTREAM} 的分支 ${BRANCH} 失败，请检查仓库名、分支名及令牌权限"
+        if [ "$UPSTREAM_CODE" != "200" ]; then
+          echo "::error::上游 ${UPSTREAM} 的分支 ${BRANCH} 不存在或无权访问（HTTP ${UPSTREAM_CODE}）"
           exit 1
         fi
 
-        git config --local user.name "github-actions[bot]"
-        git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        # 确认当前仓库是否已有该分支：404 表示需要新建
+        if ! FORK_CODE=$(curl -sS -o "$TMP_DIR/branch.json" -w '%{http_code}' "${API_HDR[@]}" \
+          "https://api.github.com/repos/${REPO}/branches/${ENC_BRANCH}"); then
+          echo "::error::无法查询当前仓库 ${REPO} 的分支 ${BRANCH}，请检查网络或令牌权限"
+          exit 1
+        fi
+        case "$FORK_CODE" in
+          200) FORK_BRANCH_EXISTS=1; BEFORE_SHA=$(jq -r '.commit.sha' "$TMP_DIR/branch.json") ;;
+          404) FORK_BRANCH_EXISTS=0; BEFORE_SHA="" ;;
+          *) echo "::error::查询当前仓库分支 ${BRANCH} 失败（HTTP ${FORK_CODE}）"; exit 1 ;;
+        esac
 
-        # 以当前仓库远端分支为起点同步；分支不存在时直接以上游为起点创建
-        if [ "$FORK_BRANCH_EXISTS" -eq 1 ]; then
-          git checkout -B "$BRANCH" "refs/remotes/origin/${BRANCH}"
-        else
-          git checkout -B "$BRANCH" "refs/remotes/upstream/${BRANCH}"
+        # gh 服务端通道仅在 fork 且同步父仓库时可用：gh 的 merge-upstream 固定打父仓库，忽略 --source
+        GH_CHANNEL=0
+        PARENT_LC=$(printf '%s' "$PARENT" | tr '[:upper:]' '[:lower:]')
+        if [ -n "$PARENT" ] && [ "$UPSTREAM_LC" = "$PARENT_LC" ]; then
+          GH_CHANNEL=1
         fi
 
-        BEFORE_SHA=$(git rev-parse HEAD)
-        UPSTREAM_SHA=$(git rev-parse "refs/remotes/upstream/${BRANCH}")
-        if [ "$FORK_BRANCH_EXISTS" -eq 0 ]; then
-          MODE="fast-forward"
-          UPDATED="true"
-          echo "已从上游 ${UPSTREAM} 初始化分支 ${BRANCH} 到 ${UPSTREAM_SHA}"
-        elif git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
-          MODE="up-to-date"
-          UPDATED="false"
-          echo "已是最新，无需同步"
-        elif git merge-base --is-ancestor HEAD "$UPSTREAM_SHA"; then
-          MODE="fast-forward"
-          UPDATED="true"
-          git merge --ff-only "$UPSTREAM_SHA"
-          echo "已快进到上游最新提交 ${UPSTREAM_SHA}"
-        elif [ "$STRATEGY" = "rebase" ]; then
-          MODE="rebase"
-          UPDATED="true"
-          if ! git rebase "$UPSTREAM_SHA"; then
-            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
-            git rebase --abort >/dev/null 2>&1 || true
-            echo "::error::变基到上游最新提交时发生冲突，已中止变基，未推送任何改动，需要手动解决"
-            if [ -n "$CONFLICTS" ]; then
-              echo "冲突文件:"
-              echo "$CONFLICTS"
-            fi
+        run_gh_fast_forward() {
+          export GH_TOKEN="$TOKEN"
+          if ! command -v gh >/dev/null 2>&1; then
+            echo "::error::未找到 gh 命令，无法使用服务端快进同步；请确认 runner 已安装 gh"
             exit 1
           fi
-          echo "已将本地提交变基到上游最新提交 ${UPSTREAM_SHA}"
-        else
-          MODE="merge"
-          UPDATED="true"
-          if ! git merge --no-edit -m "chore: sync upstream ${UPSTREAM} (${BRANCH})" "$UPSTREAM_SHA"; then
-            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
-            git merge --abort >/dev/null 2>&1 || true
-            echo "::error::合并上游更新时发生冲突，已中止合并，未推送任何改动，需要手动解决"
-            if [ -n "$CONFLICTS" ]; then
-              echo "冲突文件:"
-              echo "$CONFLICTS"
-            fi
+          if ! gh repo sync "$REPO" --source "$UPSTREAM" --branch "$BRANCH"; then
+            echo "::error::服务端快进同步失败：请确认令牌有写入权限、上游分支存在；若推送包含 .github/workflows/* 变更，classic PAT 需 workflow 权限"
             exit 1
           fi
-          echo "已生成合并提交，合并上游最新提交 ${UPSTREAM_SHA}"
-        fi
+          if ! HEAD_SHA=$(curl -fsSL "${API_HDR[@]}" \
+            "https://api.github.com/repos/${REPO}/branches/${ENC_BRANCH}" | jq -r '.commit.sha'); then
+            echo "::error::读取同步后分支 ${BRANCH} 的最新提交失败"
+            exit 1
+          fi
+          if ! UPSTREAM_HEAD=$(curl -fsSL "${API_HDR[@]}" \
+            "https://api.github.com/repos/${UPSTREAM}/branches/${ENC_BRANCH}" | jq -r '.commit.sha'); then
+            echo "::error::读取上游 ${UPSTREAM} 分支 ${BRANCH} 的最新提交失败"
+            exit 1
+          fi
+          if [ "$HEAD_SHA" != "$UPSTREAM_HEAD" ]; then
+            echo "::error::服务端同步后分支未指向上游最新提交（可能产生了非快进合并，或期间上游/本地有新提交），请重试"
+            exit 1
+          fi
+          if [ "$HEAD_SHA" = "$BEFORE_SHA" ]; then
+            MODE="up-to-date"; UPDATED="false"
+            echo "已是最新，无需同步"
+          else
+            MODE="fast-forward"; UPDATED="true"
+            echo "已快进到上游最新提交 ${HEAD_SHA}"
+          fi
+        }
 
-        if [ "$UPDATED" = "true" ]; then
-          if [ "$MODE" = "rebase" ]; then
-            if ! git push --force-with-lease="refs/heads/${BRANCH}:${BEFORE_SHA}" \
-              "$ORIGIN_URL" "HEAD:refs/heads/${BRANCH}"; then
-              echo "::error::强推失败：请确认令牌有写入权限、分支 ${BRANCH} 未被保护规则禁止强推，或期间有其他提交推入该分支（需重试）；若推送包含 .github/workflows/* 变更，classic PAT 需 workflow 权限"
+        # 仅在分叉且需要 git 整合（或新建分支）时，才按需在 $RUNNER_TEMP 下 git init + fetch
+        run_git_sync() {
+          WORKDIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/syncfork-work.XXXXXX")
+          AUTH_B64=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')
+          git -C "$WORKDIR" init -q
+          git -C "$WORKDIR" config --local user.name "github-actions[bot]"
+          git -C "$WORKDIR" config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$WORKDIR" config --local http.https://github.com/.extraheader "AUTHORIZATION: basic ${AUTH_B64}"
+
+          if ! git -C "$WORKDIR" fetch --no-tags --prune "$UPSTREAM_URL" \
+            "+refs/heads/${BRANCH}:refs/remotes/upstream/${BRANCH}"; then
+            echo "::error::拉取上游 ${UPSTREAM} 的分支 ${BRANCH} 失败，请检查仓库名、分支名及令牌权限"
+            exit 1
+          fi
+          UPSTREAM_SHA=$(git -C "$WORKDIR" rev-parse "refs/remotes/upstream/${BRANCH}")
+
+          if [ "$FORK_BRANCH_EXISTS" -eq 1 ]; then
+            if ! git -C "$WORKDIR" fetch --no-tags --prune "$ORIGIN_URL" \
+              "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"; then
+              echo "::error::拉取当前仓库分支 ${BRANCH} 失败，请检查分支是否存在及令牌权限"
               exit 1
             fi
-          elif ! git push "$ORIGIN_URL" "HEAD:refs/heads/${BRANCH}"; then
-            echo "::error::推送失败：请确认令牌有写入权限、分支 ${BRANCH} 未被保护规则禁止推送，或期间有其他提交推入该分支（需重试）"
+            git -C "$WORKDIR" checkout -q -B "$BRANCH" "refs/remotes/origin/${BRANCH}"
+          else
+            git -C "$WORKDIR" checkout -q -B "$BRANCH" "refs/remotes/upstream/${BRANCH}"
+          fi
+
+          if [ "$FORK_BRANCH_EXISTS" -eq 0 ]; then
+            MODE="fast-forward"; UPDATED="true"
+            echo "已从上游 ${UPSTREAM} 初始化分支 ${BRANCH} 到 ${UPSTREAM_SHA}"
+          elif git -C "$WORKDIR" merge-base --is-ancestor "$UPSTREAM_SHA" "$BEFORE_SHA"; then
+            MODE="up-to-date"; UPDATED="false"
+            echo "已是最新，无需同步"
+          elif git -C "$WORKDIR" merge-base --is-ancestor "$BEFORE_SHA" "$UPSTREAM_SHA"; then
+            MODE="fast-forward"; UPDATED="true"
+            git -C "$WORKDIR" merge --ff-only "$UPSTREAM_SHA"
+            echo "已快进到上游最新提交 ${UPSTREAM_SHA}"
+          elif [ "$STRATEGY" = "fast-forward" ]; then
+            echo "::error::本地分支与上游已分叉，fast-forward 策略拒绝同步（本地有独有提交）；请改用 merge 或 rebase 策略"
+            exit 1
+          elif [ "$STRATEGY" = "rebase" ]; then
+            MODE="rebase"; UPDATED="true"
+            if ! git -C "$WORKDIR" rebase "$UPSTREAM_SHA"; then
+              CONFLICTS=$(git -C "$WORKDIR" diff --name-only --diff-filter=U || true)
+              git -C "$WORKDIR" rebase --abort >/dev/null 2>&1 || true
+              echo "::error::变基到上游最新提交时发生冲突，已中止变基，未推送任何改动，需要手动解决"
+              if [ -n "$CONFLICTS" ]; then
+                echo "冲突文件:"
+                echo "$CONFLICTS"
+              fi
+              exit 1
+            fi
+            echo "已将本地提交变基到上游最新提交 ${UPSTREAM_SHA}"
+          else
+            MODE="merge"; UPDATED="true"
+            if ! git -C "$WORKDIR" merge --no-edit -m "chore: sync upstream ${UPSTREAM} (${BRANCH})" "$UPSTREAM_SHA"; then
+              CONFLICTS=$(git -C "$WORKDIR" diff --name-only --diff-filter=U || true)
+              git -C "$WORKDIR" merge --abort >/dev/null 2>&1 || true
+              echo "::error::合并上游更新时发生冲突，已中止合并，未推送任何改动，需要手动解决"
+              if [ -n "$CONFLICTS" ]; then
+                echo "冲突文件:"
+                echo "$CONFLICTS"
+              fi
+              exit 1
+            fi
+            echo "已生成合并提交，合并上游最新提交 ${UPSTREAM_SHA}"
+          fi
+
+          if [ "$UPDATED" = "true" ]; then
+            if [ "$MODE" = "rebase" ] && [ -n "$BEFORE_SHA" ]; then
+              if ! git -C "$WORKDIR" push --force-with-lease="refs/heads/${BRANCH}:${BEFORE_SHA}" \
+                "$ORIGIN_URL" "HEAD:refs/heads/${BRANCH}"; then
+                echo "::error::强推失败：请确认令牌有写入权限、分支 ${BRANCH} 未被保护规则禁止强推，或期间有其他提交推入该分支（需重试）；若推送包含 .github/workflows/* 变更，classic PAT 需 workflow 权限"
+                exit 1
+              fi
+            elif ! git -C "$WORKDIR" push "$ORIGIN_URL" "HEAD:refs/heads/${BRANCH}"; then
+              echo "::error::推送失败：请确认令牌有写入权限、分支 ${BRANCH} 未被保护规则禁止推送，或期间有其他提交推入该分支（需重试）；若推送包含 .github/workflows/* 变更，classic PAT 需 workflow 权限"
+              exit 1
+            fi
+          fi
+          HEAD_SHA=$(git -C "$WORKDIR" rev-parse HEAD)
+        }
+
+        if [ "$FORK_BRANCH_EXISTS" -eq 0 ]; then
+          echo "当前仓库不存在分支 ${BRANCH}，从上游 ${UPSTREAM} 创建"
+          run_git_sync
+        elif [ "$GH_CHANNEL" -eq 1 ]; then
+          # compare：base = fork 分支，head = 上游分支；ahead_by 是上游独有提交数，behind_by 是本地独有提交数
+          COMPARE_URL="https://api.github.com/repos/${REPO}/compare/${REPO_OWNER}:${ENC_BRANCH}...${UPSTREAM}:${ENC_BRANCH}"
+          if ! COMPARE_JSON=$(curl -fsSL "${API_HDR[@]}" "$COMPARE_URL"); then
+            echo "::error::调用 compare API 判断分叉状态失败，请检查令牌权限或上游分支是否存在"
             exit 1
           fi
+          AHEAD_BY=$(printf '%s\n' "$COMPARE_JSON" | jq -r '.ahead_by // empty')
+          BEHIND_BY=$(printf '%s\n' "$COMPARE_JSON" | jq -r '.behind_by // empty')
+          if ! [[ "$AHEAD_BY" =~ ^[0-9]+$ && "$BEHIND_BY" =~ ^[0-9]+$ ]]; then
+            echo "::error::compare API 未返回有效的 ahead_by / behind_by，无法判断分叉状态"
+            exit 1
+          fi
+          echo "compare 结果：上游领先 ${AHEAD_BY} 个提交，本地独有 ${BEHIND_BY} 个提交"
+          if [ "$AHEAD_BY" -eq 0 ]; then
+            MODE="up-to-date"; UPDATED="false"; HEAD_SHA="$BEFORE_SHA"
+            echo "已是最新，无需同步"
+          elif [ "$BEHIND_BY" -eq 0 ]; then
+            echo "仅上游有新提交，走服务端快进同步（无需 checkout）"
+            run_gh_fast_forward
+          elif [ "$STRATEGY" = "fast-forward" ]; then
+            echo "::error::本地分支与上游已分叉（本地独有 ${BEHIND_BY} 个提交），fast-forward 策略拒绝同步；请改用 merge 或 rebase 策略"
+            exit 1
+          else
+            echo "与上游分叉，按需 clone 到 \$RUNNER_TEMP 临时目录执行 ${STRATEGY} 同步"
+            run_git_sync
+          fi
+        else
+          echo "当前通道不支持 gh 服务端同步，使用 git 路径同步上游 ${UPSTREAM}"
+          run_git_sync
         fi
 
-        HEAD_SHA=$(git rev-parse HEAD)
         {
           echo "updated=$UPDATED"
           echo "mode=$MODE"
@@ -272,6 +338,7 @@ runs:
             echo "| --- | --- |"
             echo "| 上游 | ${UPSTREAM} |"
             echo "| 分支 | ${BRANCH} |"
+            echo "| 策略 | ${STRATEGY} |"
             echo "| 结果 | ${MODE} |"
             echo "| 最新提交 | \`${HEAD_SHA}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
