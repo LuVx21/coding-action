@@ -1,10 +1,10 @@
 # 功能清单
 
-## 分支整合（syncfork-git）
+## 分支整合（sync-branch）
 
 将源仓库（`source-repo`）指定分支的更新整合到目标仓库（`target-repo`）的指定分支，既支持跨仓库的 fork 同步，也支持同一仓库内的分支整合（如 `main` → `luvx/sync`），支持多种整合策略。
 
-- 位置：`.github/actions/syncfork-git/action.yml`
+- 位置：`.github/actions/sync-branch/action.yml`
 - 能力：先用参数检查步骤校验输入，再读取目标仓库信息确定源仓库与分支。跨仓库且满足 fork 条件（源仓库是目标仓库的父仓库、两者属不同所有者、源/目标分支同名）时，用 GitHub compare API 判断目标分支与源分支的关系，仅源分支有新提交时走服务端 `gh repo sync` 快进，**无需 checkout、无需 clone**（runner 未安装 gh 时自动从 cli/cli 最新 Release 下载二进制到临时目录使用，安装失败或平台不支持时降级为 git 路径完成同样的快进）；其余情况（与源分支分叉且策略为 merge/rebase、同仓库分支整合、分支名不同、同属一个所有者、目标尚无该分支）按需 `git init` + fetch 到 `$RUNNER_TEMP` 下的临时目录完成合并/变基与推送，不依赖也不污染调用方工作区，结束后自动清理临时目录与凭据。workflow 可放在任意仓库中运行；同仓库分支整合始终走 git 路径。
 - 仓库与分支参数：
   - `target-repo`：目标仓库（`owner/repo`），留空默认当前运行 workflow 的仓库。
@@ -51,7 +51,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: syncfork-${{ github.repository }}
+  group: sync-branch-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
@@ -59,7 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: LuVx21/coding-action/.github/actions/syncfork-git@main
+      - uses: LuVx21/coding-action/.github/actions/sync-branch@main
         with:
           strategy: ${{ inputs.strategy || 'fast-forward' }}
           token: ${{ secrets.SYNC_TOKEN || github.token }}
@@ -78,7 +78,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: LuVx21/coding-action/.github/actions/syncfork-git@main
+      - uses: LuVx21/coding-action/.github/actions/sync-branch@main
         with:
           target-repo: o/B
           source-repo: o/A
@@ -99,7 +99,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: syncfork-${{ github.repository }}
+  group: sync-branch-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
@@ -107,7 +107,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: LuVx21/coding-action/.github/actions/syncfork-git@main
+      - uses: LuVx21/coding-action/.github/actions/sync-branch@main
         with:
           source-repo: LuVx21/coding-action
           source-branch: main

@@ -276,7 +276,7 @@ runs:
         }
 
         # 一次读取目标仓库信息，取父仓库与默认分支，不依赖事件 payload
-        TMP_DIR=$(mktemp -d "${RUNNER_TEMP_DIR}/syncfork-api.XXXXXX")
+        TMP_DIR=$(mktemp -d "${RUNNER_TEMP_DIR}/sync-branch-api.XXXXXX")
         WORKDIR=""
         cleanup_all() {
           if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
@@ -501,7 +501,7 @@ runs:
 
         # 仅在分叉且需要 git 整合（或新建分支）时，才按需在 $RUNNER_TEMP 下 git init + fetch
         run_git_sync() {
-          WORKDIR=$(mktemp -d "${RUNNER_TEMP_DIR}/syncfork-work.XXXXXX")
+          WORKDIR=$(mktemp -d "${RUNNER_TEMP_DIR}/sync-branch-work.XXXXXX")
           TARGET_HEAD_SHA=""
           AUTH_B64=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n')
           git -C "$WORKDIR" init -q
