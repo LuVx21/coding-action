@@ -146,7 +146,7 @@ runs:
           TOKEN_SOURCE="github.token"
           TOKEN_VALUE="$DEFAULT_TOKEN"
         else
-          echo "::error::缺少令牌：请在调用方 workflow 中通过 with.token 或 env.SYNC_TOKEN 注入 \${{ secrets.SYNC_TOKEN }}"
+          echo "::error::缺少令牌：请在调用方 workflow 中通过 with.token 传入令牌，或通过 env 传入 SYNC_TOKEN（例如 secrets.SYNC_TOKEN）"
           exit 1
         fi
         if [[ "$TOKEN_VALUE" =~ [[:space:]] ]]; then
@@ -239,7 +239,7 @@ runs:
         DEFAULT_TOKEN=$(trim "${DEFAULT_TOKEN:-}")
         TOKEN="${INPUT_TOKEN:-${SYNC_TOKEN:-$DEFAULT_TOKEN}}"
         if [ -z "$TOKEN" ]; then
-          echo "::error::缺少令牌：请在调用方 workflow 中通过 with.token 或 env.SYNC_TOKEN 注入 \${{ secrets.SYNC_TOKEN }}"
+          echo "::error::缺少令牌：请在调用方 workflow 中通过 with.token 传入令牌，或通过 env 传入 SYNC_TOKEN（例如 secrets.SYNC_TOKEN）"
           exit 1
         fi
         RUNNER_TEMP_DIR="${RUNNER_TEMP:-/tmp}"
