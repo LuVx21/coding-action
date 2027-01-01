@@ -1,11 +1,6 @@
 name: skopeo-binary-build
 
 on:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - '.github/**'
   schedule:
     - cron: "0 1 * * *"
   workflow_dispatch:
